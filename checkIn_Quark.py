@@ -3,38 +3,38 @@
 """
 夸克网盘自动签到（成长任务 / 容量领取）
 
-只需粘贴一个 URL
-----------------
-把抓包得到的 growth/info 完整 URL 填到环境变量 COOKIE_QUARK（或命令行 --url），
-脚本会自动完成「查询状态 → 未签到则签到 → 回读最新容量」。
+两种凭证，任选其一，都不用装 Charles
+------------------------------------
+方式一：网页 Cookie（推荐，最省事）
 
-    export COOKIE_QUARK="https://drive-m.quark.cn/1/clouddrive/capacity/growth/info?__t=..."
-    python3 checkIn_Quark.py
+    浏览器打开 https://pan.quark.cn 登录（账号密码或短信，别扫码、别点退出登录），
+    F12 → Network → 随便点一个 drive-pc.quark.cn 的请求 → Request Headers →
+    复制整行 Cookie，然后：
 
-多账号：多个 URL 用换行、&& 或 $ 分隔，例如 COOKIE_QUARK="url1$url2"。
+        export COOKIE_QUARK="__puus=xxx; quark_session=yyy"
+        python3 checkIn_Quark.py
+
+方式二：抓包 URL（Cookie 方式不可用时的兜底）
+
+        export COOKIE_QUARK="https://drive-m.quark.cn/1/clouddrive/capacity/growth/info?__t=..."
+        python3 checkIn_Quark.py
+
+脚本会自动识别你粘贴的是 Cookie 还是 URL。多账号用换行、&& 或 $ 分隔。
 
 原理
 ----
-夸克 App 的签到接口不用 Cookie，而是「签名凭证」鉴权：
+夸克网盘的成长任务接口：
 
-    GET  https://drive-m.quark.cn/1/clouddrive/capacity/growth/info?<query>
-    POST https://drive-m.quark.cn/1/clouddrive/capacity/growth/sign?<query>
+    GET  <host>/1/clouddrive/capacity/growth/info?<query>
+    POST <host>/1/clouddrive/capacity/growth/sign?<query>
          body: {"sign_cyclic": true}
 
-<query> 里的 kps（加密登录凭证）、sign（凭证签名）、vcode（签名绑定值）以及
-ut、uc_param_str 等身份参数共同构成长期凭证，有效期跟随登录态（通常数周到数月）。
-几个实测要点，决定了本脚本为什么「原样复用 URL、绝不改写」：
-
-1. 参数必须整段沿用抓包结果，少传任意一个都会返回 401 / 31001 require login [guest]；
-2. sign 与 vcode 绑定，自己刷新 __t 时间戳会被判成游客；
-3. 今天已签时签到接口返回 400 / 44210 cap_growth_sign_repeat，属正常状态而非错误。
-
-抓包方法
---------
-1. 手机端：打开夸克 App → 我的 → 容量/签到页，在 Charles / Reqable / Stream 里
-   找到 path 为 /1/clouddrive/capacity/growth/info 的请求，复制完整 URL。
-2. 电脑端：夸克网盘 PC 客户端，同上；也可从请求头取
-   x-u-kps-wg → kps、x-u-sign-wg → sign、x-u-vcode → vcode。
+- Cookie 模式走 drive-pc.quark.cn（网页版/PC 客户端域名，认 Cookie），
+  参数固定 pr=ucpro&fr=pc。
+- URL 模式走 drive-m.quark.cn（App 域名），需要 kps / sign / vcode / ut /
+  uc_param_str 等一整套参数，少传任何一个都会 401 / 31001。
+  这几个参数是长期凭证（跟随登录态），所以脚本对 URL 原样复用、绝不改写。
+- 今天已签时签到接口返回 400 / 44210 cap_growth_sign_repeat，属正常状态而非错误。
 
 仅依赖 Python 3.6+ 标准库，无需安装任何第三方包。
 """
@@ -55,11 +55,19 @@ INFO_HOST = "https://drive-m.quark.cn"
 INFO_PATH = "/1/clouddrive/capacity/growth/info"
 SIGN_PATH = "/1/clouddrive/capacity/growth/sign"
 
-ENV_NAMES = ("COOKIE_QUARK", "QUARK_INFO_URL")
+# 网页版 / PC 客户端域名，认 Cookie 鉴权
+PC_HOST = "https://drive-pc.quark.cn"
+PC_QUERY = "pr=ucpro&fr=pc"
+
+ENV_NAMES = ("COOKIE_QUARK", "QUARK_COOKIE", "QUARK_INFO_URL")
 
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_6_2 like Mac OS X; zh-cn) "
       "AppleWebKit/601.1.46 (KHTML, like Gecko) Mobile/22G100 "
       "Quark/10.17.1.1085 QKCloud/10.17.1.1085 Mobile")
+
+# 网页版是浏览器环境，UA 用桌面 Chrome 更贴合
+WEB_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 # 今天已签到
 CODE_ALREADY_SIGNED = 44210
@@ -168,6 +176,87 @@ def sign_url_from(info_url):
     return INFO_HOST + SIGN_PATH + ("?" + query if query else "")
 
 
+def normalize_cookie(raw):
+    """
+    规整从浏览器/客户端复制来的 Cookie 字符串。
+    允许带 "Cookie:" 前缀、多余换行和末尾分号。
+    """
+    cookie = (raw or "").strip()
+    if cookie.lower().startswith("cookie:"):
+        cookie = cookie[len("cookie:"):].strip()
+    cookie = cookie.replace("\r", " ").replace("\n", " ").strip().strip(";").strip()
+    if not cookie:
+        raise ConfigError("Cookie 内容为空")
+    if "__puus" not in cookie and "__pus" not in cookie:
+        raise ConfigError(
+            "Cookie 里找不到 __puus 或 __pus，可能复制不完整。\n"
+            "请在浏览器登录 pan.quark.cn 后，从开发者工具的请求头里复制整行 Cookie。"
+        )
+    return cookie
+
+
+def parse_account_entry(entry):
+    """
+    解析一个账号条目，自动识别两种凭证：
+
+    1. 完整 URL（App 抓包得到的 growth/info 链接）→ url 模式，走 drive-m 域名
+    2. Cookie 字符串（网页版登录后复制）→ cookie 模式，走 drive-pc 域名
+
+    返回 {"type": "url"|"cookie", ...}
+    """
+    entry = (entry or "").strip()
+    if not entry:
+        raise ConfigError("账号配置为空")
+
+    # 兼容 "url=..." / "cookie=..." 这种带字段名的写法
+    lowered = entry.lower()
+    for prefix in ("url=", "cookie="):
+        if lowered.startswith(prefix):
+            entry = entry[len(prefix):].strip()
+            lowered = entry.lower()
+            break
+
+    if lowered.startswith("http"):
+        parsed = urllib.parse.urlparse(entry)
+        if not parsed.query:
+            raise ConfigError("URL 里没有查询参数，请确认复制的是含 ? 后面部分的完整 URL")
+        creds = extract_params(entry)
+        missing = [k for k, v in creds.items() if not v]
+        if missing:
+            raise ConfigError(
+                "URL 缺少参数 %s，请确认复制的是 /1/clouddrive/capacity/growth/info 的完整 URL"
+                % ",".join(missing)
+            )
+        account = {"type": "url", "info_url": entry}
+        account.update(creds)
+        return account
+
+    # 其余情况按 Cookie 处理：必须含分号分隔的 k=v
+    if "=" not in entry:
+        raise ConfigError(
+            "无法识别的账号配置：既不是 https 开头的完整 URL，也不像 Cookie。\n"
+            "当前内容：%s" % entry[:60]
+        )
+    return {"type": "cookie", "cookie": normalize_cookie(entry)}
+
+
+def build_targets(account):
+    """
+    根据凭证类型给出 (查询 URL, 签到 URL, 额外请求头)。
+    """
+    if account["type"] == "url":
+        return account["info_url"], sign_url_from(account["info_url"]), {}
+
+    cookie = account["cookie"]
+    info_url = PC_HOST + INFO_PATH + "?" + PC_QUERY
+    sign_url = PC_HOST + SIGN_PATH + "?" + PC_QUERY
+    return info_url, sign_url, {
+        "cookie": cookie,
+        "referer": "https://pan.quark.cn/",
+        "origin": "https://pan.quark.cn",
+    }
+
+
 # --------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------
@@ -200,15 +289,20 @@ def _decode(raw, headers):
         raise QuarkError("响应不是合法 JSON：%s" % text[:200])
 
 
-def request_json(opener, url, method="GET", body=None, timeout=15, retries=3):
+def request_json(opener, url, method="GET", body=None, timeout=15, retries=3,
+                 extra_headers=None, user_agent=None):
     """发请求并解析 JSON，网络类错误退避重试。返回 (status, dict)。"""
     headers = {
-        "user-agent": UA,
+        "user-agent": user_agent or UA,
         "accept": "*/*",
         "accept-encoding": "gzip",
-        "origin": "https://b.quark.cn",
-        "referer": "https://b.quark.cn/",
     }
+    if extra_headers:
+        headers.update(extra_headers)
+    else:
+        headers["origin"] = "https://b.quark.cn"
+        headers["referer"] = "https://b.quark.cn/"
+
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -230,27 +324,38 @@ def request_json(opener, url, method="GET", body=None, timeout=15, retries=3):
     raise QuarkError("网络请求失败：%s" % last_error)
 
 
-def fetch_info(opener, info_url, timeout=15, retries=3):
-    """查询签到状态。URL 原样使用，不做任何改写。"""
-    status, payload = request_json(opener, info_url, "GET", None, timeout, retries)
+def _login_hint(account):
+    if account.get("type") == "cookie":
+        return ("登录态失效（Cookie 过期或被踢下线）：请在浏览器重新登录 pan.quark.cn "
+                "并复制新的 Cookie")
+    return "登录态失效：请重新抓包 growth/info 的完整 URL 并更新配置"
+
+
+def fetch_info(opener, account, targets, timeout=15, retries=3):
+    """查询签到状态。"""
+    info_url, _, extra = targets
+    status, payload = request_json(opener, info_url, "GET", None, timeout, retries,
+                                   extra_headers=extra or None,
+                                   user_agent=WEB_UA if extra else None)
     code = payload.get("code")
     if code == CODE_NEED_LOGIN or status == 401:
-        raise QuarkError(
-            "登录态失效（code=%s）：请重新抓包 growth/info 的完整 URL 并更新配置" % code)
+        raise QuarkError("%s（code=%s）" % (_login_hint(account), code))
     if code != 0:
         raise QuarkError("查询失败：HTTP %s code=%s message=%s"
                          % (status, code, payload.get("message")))
     return payload.get("data") or {}
 
 
-def do_sign(opener, info_url, cyclic=True, timeout=15, retries=3):
+def do_sign(opener, account, targets, cyclic=True, timeout=15, retries=3):
     """
     执行签到。返回 (signed_now, message, reward_bytes)。
     signed_now=False 表示今天已经签过，不算失败。
     """
+    _, sign_url, extra = targets
     status, payload = request_json(
-        opener, sign_url_from(info_url), "POST", {"sign_cyclic": bool(cyclic)},
-        timeout, retries)
+        opener, sign_url, "POST", {"sign_cyclic": bool(cyclic)}, timeout, retries,
+        extra_headers=extra or None,
+        user_agent=WEB_UA if extra else None)
     code = payload.get("code")
     if code == 0:
         data = payload.get("data") or {}
@@ -258,7 +363,7 @@ def do_sign(opener, info_url, cyclic=True, timeout=15, retries=3):
     if code == CODE_ALREADY_SIGNED:
         return False, "今天已经签过到了", None
     if code == CODE_NEED_LOGIN or status == 401:
-        raise QuarkError("登录态失效（code=%s）：请重新抓包并更新配置" % code)
+        raise QuarkError("%s（code=%s）" % (_login_hint(account), code))
     raise QuarkError("签到失败：HTTP %s code=%s message=%s"
                      % (status, code, payload.get("message")))
 
@@ -303,7 +408,9 @@ def print_result(result, as_json):
 
     before = result.get("before") or {}
     print("=" * 56)
-    print("账号：%s" % result.get("name", ""))
+    print("账号：%s（%s）" % (
+        result.get("name", ""),
+        "网页 Cookie" if result.get("mode") == "cookie" else "抓包 URL"))
     if before:
         print("  会员类型   ：%s" % (before.get("member_type") or "-"))
         print("  当前总容量 ：%s" % before.get("total_cap"))
@@ -332,9 +439,11 @@ def run_account(opener, name, entry, args):
     """单账号流程，返回结果 dict"""
     result = {"name": name, "ok": False, "stage": "init", "message": ""}
     try:
-        info_url = parse_info_url(entry)["info_url"]
+        account = parse_account_entry(entry)
+        targets = build_targets(account)
+        result["mode"] = "cookie" if account["type"] == "cookie" else "url"
 
-        before = summarize(fetch_info(opener, info_url, args.timeout, args.retries))
+        before = summarize(fetch_info(opener, account, targets, args.timeout, args.retries))
         result["before"] = before
 
         if before["signed_today"]:
@@ -345,7 +454,7 @@ def run_account(opener, name, entry, args):
                            "message": "今天还没签到（--check 模式，不执行签到）"})
         else:
             signed_now, message, reward = do_sign(
-                opener, info_url, args.cyclic, args.timeout, args.retries)
+                opener, account, targets, args.cyclic, args.timeout, args.retries)
             result.update({
                 "ok": True,
                 "stage": "sign" if signed_now else "already",
@@ -354,7 +463,7 @@ def run_account(opener, name, entry, args):
             })
             try:
                 result["after"] = summarize(
-                    fetch_info(opener, info_url, args.timeout, args.retries))
+                    fetch_info(opener, account, targets, args.timeout, args.retries))
             except QuarkError:
                 pass
     except ConfigError as error:
@@ -367,24 +476,31 @@ def run_account(opener, name, entry, args):
     return result
 
 
-def load_entries(cli_url):
-    """取账号列表：--url 优先，其次环境变量 COOKIE_QUARK / QUARK_INFO_URL"""
-    if cli_url:
-        return split_account_entries(cli_url)
+def load_entries(cli_value):
+    """
+    取账号列表：--url / --cookie 优先，其次环境变量。
+    每个条目可以是「完整 URL」或「Cookie」，脚本会自动识别。
+    """
+    if cli_value:
+        return split_account_entries(cli_value)
     for env_name in ENV_NAMES:
         raw = os.environ.get(env_name)
         if raw and raw.strip():
             return split_account_entries(raw)
     raise ConfigError(
-        "没有找到账号配置。\n"
-        "请设置环境变量 COOKIE_QUARK（粘贴 growth/info 的完整 URL），\n"
-        "或使用：python3 checkIn_Quark.py --url \"https://drive-m.quark.cn/...\""
+        "没有找到账号配置。两种都行：\n"
+        "  1) 粘贴网页 Cookie： export COOKIE_QUARK=\"__puus=xxx; quark_session=yyy\"\n"
+        "  2) 粘贴抓包 URL  ： export COOKIE_QUARK=\"https://drive-m.quark.cn/1/clouddrive/...\"\n"
+        "或临时用命令行：python3 checkIn_Quark.py --cookie \"...\" / --url \"...\""
     )
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="夸克网盘自动签到（粘贴一个 URL 即可）")
+    parser = argparse.ArgumentParser(
+        description="夸克网盘自动签到（粘贴网页 Cookie 或抓包 URL 任选其一）")
     parser.add_argument("--url", "-u", help="growth/info 完整 URL，多个用 $ 或换行分隔")
+    parser.add_argument("--cookie", "-k",
+                        help="网页版登录后的 Cookie，多个用 $ 或换行分隔")
     parser.add_argument("--check", action="store_true", help="只查询状态，不签到")
     parser.add_argument("--cyclic", dest="cyclic", action="store_true", default=True,
                         help="连签模式（默认开启）")
@@ -398,7 +514,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
-        entries = load_entries(args.url)
+        entries = load_entries(args.cookie or args.url)
     except ConfigError as error:
         print(str(error), file=sys.stderr)
         return 2

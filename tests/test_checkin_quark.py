@@ -5,9 +5,12 @@ from contextlib import redirect_stderr, redirect_stdout
 import checkIn_Quark
 from checkIn_Quark import (
     ConfigError,
+    build_targets,
     extract_params,
     human_size,
     main,
+    normalize_cookie,
+    parse_account_entry,
     parse_info_url,
     sign_url_from,
     split_account_entries,
@@ -115,6 +118,63 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(info["total_sign_days"], 213)
         self.assertEqual(info["sign_progress"], 3)
         self.assertTrue(info["last_reward_time"])
+
+
+class CookieModeTests(unittest.TestCase):
+    def test_normalize_strips_prefix_and_noise(self):
+        raw = " Cookie: __puus=abc; quark_session=def; \n"
+        self.assertEqual(normalize_cookie(raw), "__puus=abc; quark_session=def")
+
+    def test_normalize_rejects_empty(self):
+        with self.assertRaises(ConfigError):
+            normalize_cookie("   ")
+
+    def test_normalize_rejects_cookie_without_token(self):
+        with self.assertRaises(ConfigError) as ctx:
+            normalize_cookie("foo=bar; baz=1")
+        self.assertIn("__puus", str(ctx.exception))
+
+    def test_entry_detects_url_mode(self):
+        account = parse_account_entry(BASE + "?" + QUERY)
+        self.assertEqual(account["type"], "url")
+
+    def test_entry_detects_cookie_mode(self):
+        account = parse_account_entry("__puus=abc; quark_session=def")
+        self.assertEqual(account["type"], "cookie")
+        self.assertEqual(account["cookie"], "__puus=abc; quark_session=def")
+
+    def test_entry_accepts_cookie_prefix(self):
+        account = parse_account_entry("cookie=__pus=abc")
+        self.assertEqual(account["type"], "cookie")
+        self.assertEqual(account["cookie"], "__pus=abc")
+
+    def test_entry_rejects_garbage(self):
+        with self.assertRaises(ConfigError):
+            parse_account_entry("这不是凭证")
+
+    def test_cookie_targets_use_pc_host(self):
+        account = parse_account_entry("__puus=abc; quark_session=def")
+        info_url, sign_url, headers = build_targets(account)
+        self.assertTrue(info_url.startswith(
+            "https://drive-pc.quark.cn/1/clouddrive/capacity/growth/info?"))
+        self.assertTrue(sign_url.startswith(
+            "https://drive-pc.quark.cn/1/clouddrive/capacity/growth/sign?"))
+        self.assertIn("pr=ucpro&fr=pc", info_url)
+        self.assertEqual(headers["cookie"], "__puus=abc; quark_session=def")
+
+    def test_url_targets_carry_no_cookie(self):
+        account = parse_account_entry(BASE + "?" + QUERY)
+        _, sign_url, headers = build_targets(account)
+        self.assertTrue(sign_url.startswith(
+            "https://drive-m.quark.cn/1/clouddrive/capacity/growth/sign?"))
+        self.assertEqual(headers, {})
+
+    def test_main_with_bad_cookie_returns_1(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["--cookie", "foo=bar"])
+        self.assertEqual(code, 1)
+        self.assertIn("__puus", out.getvalue())
 
 
 class MainTests(unittest.TestCase):
