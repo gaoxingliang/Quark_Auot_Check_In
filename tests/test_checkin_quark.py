@@ -1,180 +1,144 @@
 import io
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
+import checkIn_Quark
 from checkIn_Quark import (
     ConfigError,
-    Quark,
-    QuarkAPIError,
     extract_params,
+    human_size,
     main,
-    parse_account,
+    parse_info_url,
+    sign_url_from,
     split_account_entries,
+    summarize,
 )
 
-
-class FakeResponse:
-    def __init__(self, payload, status_code=200):
-        self.payload = payload
-        self.status_code = status_code
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise QuarkAPIError(f"HTTP {self.status_code}")
-
-    def json(self):
-        return self.payload
+BASE = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/info"
+QUERY = ("__t=1797488210468&sign_cyclic=true&kps=KPS%2Bvalue%3D%3D"
+         "&sign=SIGN%2Bvalue&vcode=1797488210456&ut=UT&uc_param_str=dnfr")
 
 
-class FakeSession:
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.calls = []
+class SplitEntriesTests(unittest.TestCase):
+    def test_newline_and_ampersand_and_dollar(self):
+        raw = "url-a\nurl-b&&url-c$url-d"
+        self.assertEqual(
+            split_account_entries(raw), ["url-a", "url-b", "url-c", "url-d"])
 
-    def request(self, method, url, **kwargs):
-        self.calls.append((method, url, kwargs))
-        return self.responses.pop(0)
-
-
-class ParsingTests(unittest.TestCase):
-    def test_split_accounts_supports_newlines_crlf_and_double_ampersand(self):
-        entries = split_account_entries(" one \r\n\r\n two && three ")
-        self.assertEqual(entries, ["one", "two", "three"])
-
-    def test_extract_params_from_captured_url(self):
-        params = extract_params(
-            "https://drive-m.quark.cn/path?foo=1&kps=a%2Bb&sign=s&vcode=v"
-        )
-        self.assertEqual(params, {"kps": "a+b", "sign": "s", "vcode": "v"})
+    def test_empty_raises(self):
+        for value in (None, "", "   \n  "):
+            with self.subTest(value=value):
+                with self.assertRaises(ConfigError):
+                    split_account_entries(value)
 
 
-    def test_extract_params_preserves_literal_plus_in_new_captured_url(self):
-        params = extract_params(
-            "https://drive-m.quark.cn/1/clouddrive/act/growth/reward"
-            "?mt=token+part&kps=AASx+abc%2Bencoded%3D"
-            "&sign=AAQH+sig%2Bencoded%3D&vcode=1790667254217&app=clouddrive"
-        )
-        self.assertEqual(params["kps"], "AASx+abc+encoded=")
-        self.assertEqual(params["sign"], "AAQH+sig+encoded=")
-        self.assertEqual(params["vcode"], "1790667254217")
+class ExtractParamsTests(unittest.TestCase):
+    def test_keeps_literal_plus_signs(self):
+        # 夸克凭证里的 "+" 不能被当成空格
+        creds = extract_params(BASE + "?kps=a+b&sign=c+d&vcode=e+f")
+        self.assertEqual(creds["kps"], "a+b")
+        self.assertEqual(creds["sign"], "c+d")
+        self.assertEqual(creds["vcode"], "e+f")
 
-    def test_parse_account_supports_legacy_format(self):
-        account = parse_account("user=张三; kps=k; sign=s; vcode=v;", 1)
-        self.assertEqual(account["user"], "张三")
-        self.assertEqual(account["kps"], "k")
+    def test_percent_encoded_values_are_decoded(self):
+        creds = extract_params(BASE + "?" + QUERY)
+        self.assertEqual(creds["kps"], "KPS+value==")
+        self.assertEqual(creds["sign"], "SIGN+value")
+        self.assertEqual(creds["vcode"], "1797488210456")
 
-    def test_parse_account_supports_captured_url_format(self):
-        account = parse_account(
-            "user=李四; url=https://example.test/reward?kps=k&sign=s&vcode=v;",
-            1,
-        )
-        self.assertEqual(account["sign"], "s")
-
-    def test_parse_account_reports_missing_parameters(self):
-        with self.assertRaisesRegex(ConfigError, "sign, vcode"):
-            parse_account("user=张三; kps=k;", 1)
+    def test_missing_params_returns_empty(self):
+        creds = extract_params(BASE + "?kps=only")
+        self.assertEqual(creds["sign"], "")
+        self.assertEqual(creds["vcode"], "")
 
 
-class ClientTests(unittest.TestCase):
-    def setUp(self):
-        self.account = {"user": "测试", "kps": "k", "sign": "s", "vcode": "v"}
+class ParseInfoUrlTests(unittest.TestCase):
+    def test_valid_url(self):
+        account = parse_info_url(BASE + "?" + QUERY)
+        self.assertEqual(account["info_url"], BASE + "?" + QUERY)
+        self.assertEqual(account["vcode"], "1797488210456")
 
-    def test_already_signed_is_successful(self):
-        session = FakeSession(
-            [
-                FakeResponse(
-                    {
-                        "data": {
-                            "88VIP": False,
-                            "total_capacity": 1024,
-                            "cap_composition": {"sign_reward": 512},
-                            "cap_sign": {
-                                "sign_daily": True,
-                                "sign_daily_reward": 256,
-                                "sign_progress": 2,
-                                "sign_target": 7,
-                            },
-                        }
-                    }
-                )
-            ]
-        )
-        result = Quark(self.account, session=session).do_sign()
-        self.assertIn("今日已签到", result)
-        self.assertEqual(len(session.calls), 1)
+    def test_url_equals_prefix_is_stripped(self):
+        account = parse_info_url("url=" + BASE + "?" + QUERY)
+        self.assertTrue(account["info_url"].startswith(BASE))
 
-    def test_unsigned_account_posts_sign_request(self):
-        session = FakeSession(
-            [
-                FakeResponse(
-                    {
-                        "data": {
-                            "88VIP": True,
-                            "total_capacity": 2048,
-                            "cap_composition": {},
-                            "cap_sign": {
-                                "sign_daily": False,
-                                "sign_progress": 2,
-                                "sign_target": 7,
-                            },
-                        }
-                    }
-                ),
-                FakeResponse({"data": {"sign_daily_reward": 1024}}),
-            ]
-        )
-        result = Quark(self.account, session=session).do_sign()
-        self.assertIn("签到成功", result)
-        self.assertEqual([call[0] for call in session.calls], ["GET", "POST"])
+    def test_non_url_rejected(self):
+        with self.assertRaises(ConfigError):
+            parse_info_url("kps=a;sign=b;vcode=c")
 
-    def test_api_error_is_not_treated_as_success(self):
-        session = FakeSession([FakeResponse({"code": 401, "message": "凭证失效"})])
-        with self.assertRaisesRegex(QuarkAPIError, "凭证失效"):
-            Quark(self.account, session=session).do_sign()
+    def test_url_without_query_rejected(self):
+        with self.assertRaises(ConfigError):
+            parse_info_url(BASE)
+
+    def test_url_missing_credentials_rejected(self):
+        with self.assertRaises(ConfigError) as ctx:
+            parse_info_url(BASE + "?kps=a&sign=b")
+        self.assertIn("vcode", str(ctx.exception))
+
+
+class SignUrlTests(unittest.TestCase):
+    def test_only_path_changes(self):
+        info_url = BASE + "?" + QUERY
+        sign_url = sign_url_from(info_url)
+        self.assertTrue(sign_url.startswith(
+            "https://drive-m.quark.cn/1/clouddrive/capacity/growth/sign?"))
+        # 参数必须整段保留，一个都不能丢
+        self.assertEqual(sign_url.split("?", 1)[1], QUERY)
+
+
+class HumanSizeTests(unittest.TestCase):
+    def test_units(self):
+        self.assertEqual(human_size(0), "0 B")
+        self.assertEqual(human_size(1024), "1.00 KB")
+        self.assertEqual(human_size(20971520), "20.00 MB")
+        self.assertEqual(human_size("bad"), "-")
+
+
+class SummarizeTests(unittest.TestCase):
+    def test_fields(self):
+        data = {
+            "member_type": "NORMAL",
+            "use_capacity": 1024 ** 3,
+            "cap_growth": {"cur_total_cap": 2 * 1024 ** 3, "cur_total_sign_day": 213},
+            "cap_sign": {
+                "sign_daily": True,
+                "sign_progress": 3,
+                "sign_target": 7,
+                "sign_daily_reward": 20971520,
+                "sign_records": [{"reward_cap": 20971520, "sign_time": 1797488212000}],
+            },
+        }
+        info = summarize(data)
+        self.assertTrue(info["signed_today"])
+        self.assertEqual(info["today_reward"], "20.00 MB")
+        self.assertEqual(info["total_cap"], "2.00 GB")
+        self.assertEqual(info["total_sign_days"], 213)
+        self.assertEqual(info["sign_progress"], 3)
+        self.assertTrue(info["last_reward_time"])
 
 
 class MainTests(unittest.TestCase):
-    def test_multi_account_continues_after_one_failure_and_returns_nonzero(self):
-        seen = []
+    def test_missing_config_returns_2(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main([])
+        self.assertEqual(code, 2)
+        self.assertIn("COOKIE_QUARK", err.getvalue())
 
-        class StubQuark:
-            def __init__(self, account):
-                self.account = account
+    def test_url_without_query_returns_1(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["--url", "https://example.com/not-quark"])
+        self.assertEqual(code, 1)
+        self.assertIn("没有查询参数", out.getvalue())
 
-            def do_sign(self):
-                seen.append(self.account["user"])
-                if self.account["user"] == "坏账号":
-                    raise QuarkAPIError("凭证失效")
-                return "✅ 签到成功"
-
-        raw = (
-            "user=坏账号;kps=1;sign=1;vcode=1;\n"
-            "user=好账号;kps=2;sign=2;vcode=2;"
-        )
-        with redirect_stdout(io.StringIO()):
-            exit_code = main(raw, quark_factory=StubQuark)
-
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(seen, ["坏账号", "好账号"])
-
-    def test_all_accounts_success_returns_zero(self):
-        class StubQuark:
-            def __init__(self, account):
-                self.account = account
-
-            def do_sign(self):
-                return "✅ 签到成功"
-
-        with redirect_stdout(io.StringIO()):
-            exit_code = main(
-                "user=账号;kps=1;sign=1;vcode=1;", quark_factory=StubQuark
-            )
-        self.assertEqual(exit_code, 0)
-
-    def test_missing_environment_returns_configuration_error(self):
-        with redirect_stdout(io.StringIO()):
-            exit_code = main("")
-        self.assertEqual(exit_code, 2)
+    def test_url_missing_credentials_returns_1(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["--url", "https://drive-m.quark.cn/1/clouddrive/"
+                                 "capacity/growth/info?kps=only"])
+        self.assertEqual(code, 1)
+        self.assertIn("缺少参数", out.getvalue())
 
 
 if __name__ == "__main__":

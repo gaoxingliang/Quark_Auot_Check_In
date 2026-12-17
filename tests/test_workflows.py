@@ -1,13 +1,17 @@
 from pathlib import Path
 import unittest
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:  # 本地未装 PyYAML 时跳过，CI 会装
+    yaml = None
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkflowSyntaxTests(unittest.TestCase):
+    @unittest.skipIf(yaml is None, "需要 PyYAML：pip install -r requirements-dev.txt")
     def test_all_workflows_are_valid_yaml_mappings(self):
         workflow_dir = ROOT / ".github" / "workflows"
         for path in workflow_dir.glob("*.yml"):

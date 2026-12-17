@@ -1,1 +1,2 @@
-requests==2.34.2
+# 本脚本只依赖 Python 3.6+ 标准库，无需安装第三方包。
+# 保留此文件是为了让 `pip install -r requirements.txt` 在 CI 中照常执行。
