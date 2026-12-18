@@ -134,6 +134,15 @@ class CookieModeTests(unittest.TestCase):
             normalize_cookie("foo=bar; baz=1")
         self.assertIn("__puus", str(ctx.exception))
 
+    def test_normalize_rejects_truncated_with_ellipsis(self):
+        for bad in ("__puus=abc\u2026def", "__puus=abc...def"):
+            with self.assertRaises(ConfigError) as ctx:
+                normalize_cookie(bad)
+            self.assertIn("截断", str(ctx.exception))
+
+    def test_normalize_strips_zero_width_chars(self):
+        self.assertEqual(normalize_cookie("__puus=abc\u200b; quark_session=d"), "__puus=abc; quark_session=d")
+
     def test_entry_detects_url_mode(self):
         account = parse_account_entry(BASE + "?" + QUERY)
         self.assertEqual(account["type"], "url")

@@ -187,6 +187,19 @@ def normalize_cookie(raw):
     cookie = cookie.replace("\r", " ").replace("\n", " ").strip().strip(";").strip()
     if not cookie:
         raise ConfigError("Cookie 内容为空")
+
+    # 浏览器/聊天窗口显示时会把过长内容截断成 "…"，粘过来就是坏数据，
+    # 直接报错比让 urllib 抛 latin-1 编码异常清楚得多。
+    if "\u2026" in cookie or "..." in cookie:
+        raise ConfigError(
+            "Cookie 里含省略号（… 或 ...），说明复制时被截断了，不是完整 Cookie。\n"
+            "请在 F12 的 Network 面板里右键请求 → Copy → Copy as cURL，\n"
+            "从里面取 -H 'cookie: ...' 那一整行；或双击 Cookie 值全选后再复制。"
+        )
+
+    # 去掉零宽字符、不间断空格等看不见的字符
+    cookie = "".join(ch for ch in cookie if 32 <= ord(ch) < 127)
+
     if "__puus" not in cookie and "__pus" not in cookie:
         raise ConfigError(
             "Cookie 里找不到 __puus 或 __pus，可能复制不完整。\n"
@@ -343,7 +356,17 @@ def fetch_info(opener, account, targets, timeout=15, retries=3):
     if code != 0:
         raise QuarkError("查询失败：HTTP %s code=%s message=%s"
                          % (status, code, payload.get("message")))
-    return payload.get("data") or {}
+    data = payload.get("data") or {}
+    if account.get("type") == "cookie" and not data:
+        raise QuarkError(
+            "Cookie 模式拿到空数据：服务端对这个接口只在 App/PC 客户端凭据下返回成长信息，"
+            "网页 Cookie 登录态能通过鉴权（member 接口正常），但 growth 接口恒返回 {}，"
+            "因此无法查询或领取签到容量。\n"
+            "请改用抓包 URL 模式：在 .github/workflows 的 COOKIE_QUARK Secret 里换成\n"
+            "https://drive-m.quark.cn/1/clouddrive/capacity/growth/info?__t=...&kps=...&sign=...&vcode=...\n"
+            "（PC 客户端抓包即可，不必用手机）。"
+        )
+    return data
 
 
 def do_sign(opener, account, targets, cyclic=True, timeout=15, retries=3):
@@ -410,7 +433,7 @@ def print_result(result, as_json):
     print("=" * 56)
     print("账号：%s（%s）" % (
         result.get("name", ""),
-        "网页 Cookie" if result.get("mode") == "cookie" else "抓包 URL"))
+        {"cookie": "网页 Cookie", "url": "抓包 URL"}.get(result.get("mode"), "凭证未识别")))
     if before:
         print("  会员类型   ：%s" % (before.get("member_type") or "-"))
         print("  当前总容量 ：%s" % before.get("total_cap"))
